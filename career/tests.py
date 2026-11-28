@@ -5,18 +5,41 @@ import pymupdf
 import requests
 from django.contrib.auth import get_user_model
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.urls import reverse
 
-from .models import GitHubAnalysis, InterviewSession, ResumeAnalysis, Roadmap, RoadmapTask
-from .services.github import fetch_github_profile
+from .models import GitHubAnalysis, InterviewSession, ProjectOriginalityScan, ResumeAnalysis, Roadmap, RoadmapTask
+from .services.github import GitHubRateLimitError, analyze_repositories, calculate_authenticity_evidence, extract_skill_evidence, fetch_github_profile, get_github_rate_limit, normalize_username
 from .services.interview import evaluate_answer, interview_questions, generate_interview_questions, summarize_interview
 from .services.matching import ROLE_PROFILES, analyze_match, recommend_alternative_roles
-from .services.ollama import create_roadmap, generate_json
+from .services.ollama import create_roadmap, generate_json, normalize_repository_items, understand_repository
+from .services.originality import compare_sources, scan_repository
 from .services.resume import detect_skills, extract_pdf_text, extract_resume_sections
 
 
 class ResumeServiceTests(TestCase):
+    def test_repository_item_normalization_does_not_split_strings_into_characters(self):
+        value = "Clarify the README.\n- Add tests.\n2. Document the API."
+        self.assertEqual(normalize_repository_items(value), ["Clarify the README.", "Add tests.", "Document the API."])
+
+    def test_repository_item_normalization_preserves_lists_and_handles_malformed_values(self):
+        self.assertEqual(normalize_repository_items(["Python", "Django"]), ["Python", "Django"])
+        self.assertEqual(normalize_repository_items({"items": ["One", "Two"]}), ["One", "Two"])
+        self.assertEqual(normalize_repository_items(None), [])
+        self.assertEqual(normalize_repository_items(42), [])
+
+    @patch("career.services.ollama.generate_json")
+    def test_ollama_summary_normalizes_string_fields(self, generate):
+        generate.return_value = {
+            "purpose": "A project", "architecture": "Layered", "technologies": "Python, Django",
+            "important_parts": "- settings.py\n- urls.py", "placeholders": [], "mismatches": [],
+            "improvements": "Clarify the README.\n- Add tests.", "questions": [],
+        }
+        result = understand_repository({"name": "demo", "evidence": [], "source_files": []})
+        self.assertEqual(result["technologies"], ["Python", "Django"])
+        self.assertEqual(result["important_parts"], ["settings.py", "urls.py"])
+        self.assertEqual(result["improvements"], ["Clarify the README.", "Add tests."])
+
     def test_phrase_matching_avoids_substrings_and_keeps_punctuation(self):
         self.assertEqual(detect_skills("Capital city and reactions"), [])
         self.assertEqual(
@@ -254,6 +277,49 @@ class GitHubServiceTests(TestCase):
         with self.assertRaises(ValueError):
             fetch_github_profile("bad/name")
         get.assert_not_called()
+
+    @patch("career.services.github.requests.get")
+    def test_rate_limit_response_has_a_specific_exception(self, get):
+        get.return_value = Mock(status_code=403, headers={"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "123"})
+        with self.assertRaises(GitHubRateLimitError):
+            fetch_github_profile("dev")
+
+    @override_settings(GITHUB_TOKEN="test-token-never-logged")
+    @patch("career.services.github.requests.get")
+    def test_all_profile_requests_use_configured_bearer_token(self, get):
+        get.side_effect = [
+            self.response({"name": "Dev", "public_repos": 0}),
+            self.response([]),
+        ]
+        fetch_github_profile("dev")
+        self.assertEqual(get.call_count, 2)
+        for call in get.call_args_list:
+            self.assertEqual(call.kwargs["headers"]["Authorization"], "Bearer test-token-never-logged")
+
+    @patch("career.services.github.requests.get")
+    def test_invalid_token_response_is_specific(self, get):
+        get.return_value = Mock(status_code=401, headers={})
+        with self.assertRaisesMessage(ValueError, "invalid or expired"):
+            fetch_github_profile("dev")
+
+    @override_settings(GITHUB_TOKEN="test-token-never-logged")
+    @patch("career.services.github.requests.get")
+    def test_rate_limit_diagnostic_reports_quota_without_token(self, get):
+        get.return_value = self.response({"resources": {"core": {"limit": 5000, "remaining": 4999, "reset": 123}}})
+        result = get_github_rate_limit()
+        self.assertTrue(result["token_configured"])
+        self.assertTrue(result["token_recognized"])
+        self.assertEqual(result["remaining"], 4999)
+        self.assertNotIn("test-token-never-logged", repr(result))
+
+    @patch("career.services.github.requests.get")
+    def test_rate_limit_diagnostic_still_reports_all_buckets_when_core_is_exhausted(self, get):
+        response = self.response({"resources": {"core": {"limit": 60, "remaining": 0, "reset": 1795864799}, "search": {"limit": 10, "remaining": 10, "reset": 1795864323}}})
+        response.headers = {"X-RateLimit-Limit": "60", "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1795864799", "X-RateLimit-Resource": "core"}
+        get.return_value = response
+        result = get_github_rate_limit()
+        self.assertEqual(result["remaining"], 0)
+        self.assertEqual(result["resources"]["search"]["remaining"], 10)
 
 
 class OllamaServiceTests(TestCase):
@@ -781,3 +847,120 @@ class CareerViewTests(TestCase):
         self.assertIn(f"session={new_session.id}", response.url)
         active = self.client.get(response.url)
         self.assertContains(active, "Frontend HTML question")
+
+
+class GitHubEvidenceTests(TestCase):
+    def test_authenticity_calculation_handles_missing_and_empty_dimensions(self):
+        missing = calculate_authenticity_evidence({})
+        empty_commit = calculate_authenticity_evidence({"dimensions": {"commit_history": {"available": False, "score": None}}})
+        self.assertIsNone(missing["score"])
+        self.assertIsNone(empty_commit["score"])
+        self.assertEqual(missing["category"], "Unavailable")
+
+    @patch("career.services.github._cached_json", side_effect=ConnectionError("GitHub unavailable"))
+    def test_repository_api_failure_emits_consistent_unavailable_dimensions(self, _get_json):
+        result = analyze_repositories("owner", [{"name": "demo", "language": "Python"}], {})["repositories"][0]
+        self.assertEqual(set(result["dimensions"]), {"commit_history", "code_quality", "implementation_depth", "documentation", "testing", "ownership"})
+        self.assertFalse(result["dimensions"]["commit_history"]["available"])
+        self.assertIsNone(result["dimensions"]["commit_history"]["score"])
+        self.assertEqual(result["authenticity"]["category"], "Unavailable")
+
+    @patch("career.services.github._cached_json")
+    def test_empty_commit_history_is_unavailable_not_zero_evidence(self, get_json):
+        get_json.side_effect = [[], []]
+        result = analyze_repositories("owner", [{"name": "demo", "language": "Python"}], {})["repositories"][0]
+        self.assertFalse(result["dimensions"]["commit_history"]["available"])
+        self.assertIsNone(result["dimensions"]["commit_history"]["score"])
+        self.assertIn("empty public commit history", result["dimensions"]["commit_history"]["evidence"][0])
+
+    def test_originality_exact_and_near_similarity_are_evidence_categories(self):
+        exact = compare_sources("def greet():\n    return 'hello'", "def greet():\n    return 'hello'", "app.py", "source.py", "Python")
+        near = compare_sources("def greet():\n    return 'hello'\n\ndef extra():\n    return 1", "def greet():\n    return 'hello'", "app.py", "source.py", "Python")
+        self.assertEqual(exact["match_type"], "exact_duplicate")
+        self.assertTrue(near["match"])
+        self.assertIn(near["match_type"], {"high_similarity", "moderate_similarity"})
+
+    def test_originality_excludes_dependencies_and_reports_insufficient_without_source_corpus(self):
+        result = scan_repository({"fork": False, "source_contents": [
+            {"path": "node_modules/pkg/index.js", "content": "same", "size": 4},
+            {"path": "app.py", "content": "print('hello')", "size": 14},
+        ]})
+        self.assertEqual(result["assessment"], "Insufficient Evidence")
+        self.assertEqual(result["coverage"]["files_considered"], 1)
+        self.assertFalse(result["coverage"]["public_comparison_performed"])
+
+    def test_originality_scan_is_persisted_to_analysis_owner(self):
+        user = get_user_model().objects.create_user(username="scan-owner", password="password123")
+        record = GitHubAnalysis.objects.create(user=user, username="owner", profile_data={}, analysis_data={})
+        scan = ProjectOriginalityScan.objects.create(user=user, github_analysis=record, repository_name="demo", assessment={"category": "Insufficient evidence"})
+        self.assertEqual(ProjectOriginalityScan.objects.filter(user=user).get().pk, scan.pk)
+
+    def test_repository_detail_and_compare_routes_are_owner_scoped(self):
+        user = get_user_model().objects.create_user(username="owner", password="password123")
+        other = get_user_model().objects.create_user(username="other", password="password123")
+        GitHubAnalysis.objects.create(user=user, username="owner", profile_data={}, analysis_data={"repositories": [{
+            "name": "demo", "description": "demo", "language": "Python", "stars": 0, "forks": 0,
+            "authenticity": {"score": 50, "category": "Limited development evidence", "calculation": "weighted", "disclaimer": "not authorship"},
+            "dimensions": {}, "technologies": [], "source_files": [], "code_quality_observations": [], "positive_evidence": [], "areas_for_improvement": [],
+            "ai_summary": {"source": "test", "ai_status": "success", "model": "test", "purpose": "A demo", "architecture": "Layered", "technologies": "Python, Django", "important_parts": "- settings.py", "improvements": "Clarify the README and add tests.", "mismatches": []},
+        }]})
+        self.client.force_login(user)
+        detail = self.client.get(reverse("github_repository_detail", kwargs={"repository": "demo"}))
+        compare = self.client.get(reverse("github_compare"), {"repo": "demo"})
+        self.assertEqual(detail.status_code, 200)
+        self.assertContains(detail, "Clarify the README and add tests.")
+        self.assertNotContains(detail, ">C</li>")
+        self.assertEqual(compare.status_code, 200)
+        self.client.force_login(other)
+        self.assertEqual(self.client.get(reverse("github_repository_detail", kwargs={"repository": "demo"})).status_code, 302)
+
+    @patch("career.views.explain_originality", return_value={"ai_status": "fallback", "model": "test", "summary": "bounded evidence"})
+    @patch("career.views.scan_repository")
+    @patch("career.views.discover_public_matches")
+    @patch("career.views.fetch_repository_for_originality")
+    def test_public_source_scan_saves_complete_result(self, fetch, discover, scan, _explain):
+        user = get_user_model().objects.create_user(username="scan-user", password="password123")
+        record = GitHubAnalysis.objects.create(user=user, username="owner", profile_data={}, analysis_data={"repositories": [{"name": "demo", "url": "https://github.com/owner/demo"}]})
+        snapshot = {"name": "demo", "source_contents": [{"path": "app.py", "content": "print('hello')", "size": 14}], "comparison_contents": []}
+        fetch.return_value = snapshot
+        discover.return_value = {"matches": [], "sources": [], "coverage": {"status": "searched", "searched": True}}
+        scan.return_value = {"origin": {}, "matches": [{"source_kind": "github_code_search", "source_name": "public/source", "source_url": "https://github.com/public/source", "candidate_file": "app.py", "source_file": "main.py", "match_type": "high_similarity", "score": 88.0, "evidence": ["Shared normalized code sections."]}], "potential_sources": [], "assessment": "Possible Copied Content", "development": {}, "coverage": {"files_considered": 1, "search": {"status": "searched"}}}
+        self.client.force_login(user)
+        response = self.client.post(reverse("github_repository_detail", kwargs={"repository": "demo"}))
+        saved = ProjectOriginalityScan.objects.get(github_analysis=record, repository_name="demo")
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(saved.assessment["category"], "Possible Copied Content")
+        self.assertEqual(saved.matches.count(), 1)
+
+    @patch("career.views.fetch_repository_for_originality", side_effect=GitHubRateLimitError("quota exhausted", resource="search", limit="30", remaining="0", reset="123"))
+    def test_rate_limited_scan_is_saved_as_failed_without_replacing_history(self, _fetch):
+        user = get_user_model().objects.create_user(username="rate-user", password="password123")
+        record = GitHubAnalysis.objects.create(user=user, username="owner", profile_data={}, analysis_data={"repositories": [{"name": "demo", "url": "https://github.com/owner/demo"}]})
+        previous = ProjectOriginalityScan.objects.create(user=user, github_analysis=record, repository_name="demo", status="COMPLETED", assessment={"category": "Originality Evidence Found"})
+        self.client.force_login(user)
+        response = self.client.post(reverse("github_repository_detail", kwargs={"repository": "demo"}), {"fresh_scan": "1"})
+        failed = ProjectOriginalityScan.objects.exclude(pk=previous.pk).get(repository_name="demo")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(failed.status, "FAILED")
+        self.assertEqual(failed.coverage["resource"], "search")
+        self.assertTrue(ProjectOriginalityScan.objects.filter(pk=previous.pk, status="COMPLETED").exists())
+
+    def test_profile_url_is_normalized_and_invalid_path_rejected(self):
+        self.assertEqual(normalize_username("https://github.com/octocat"), "octocat")
+        with self.assertRaises(ValueError):
+            normalize_username("github.com/octocat/project")
+
+    def test_source_code_evidence_is_separate_from_self_declared_evidence(self):
+        evidence = extract_skill_evidence([{"evidence": [
+            {"skill": "django", "source": "self_declared", "evidence": [{"file": "README.md"}]},
+            {"skill": "django", "source": "source_code", "evidence": [{"file": "settings.py"}]},
+        ]}])
+        self.assertEqual({item["source"] for item in evidence}, {"self_declared", "source_code"})
+
+    def test_authenticity_score_discloses_that_it_is_evidence_not_authorship(self):
+        result = calculate_authenticity_evidence({"dimensions": {
+            "commit_history": {"score": 80}, "code_quality": {"score": 80}, "implementation_depth": {"score": 80},
+            "documentation": {"score": 80}, "testing": {"score": 80}, "ownership": {"score": 80},
+        }})
+        self.assertEqual(result["score"], 80)
+        self.assertIn("not proof of human authorship", result["disclaimer"])

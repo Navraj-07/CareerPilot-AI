@@ -1,8 +1,10 @@
 import os
 from pathlib import Path
 from django.core.management.utils import get_random_secret_key
+from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(BASE_DIR / ".env")
 SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY") or get_random_secret_key()
 DEBUG = os.environ.get("DJANGO_DEBUG", "true").lower() == "true"
 ALLOWED_HOSTS = [host.strip() for host in os.environ.get("DJANGO_ALLOWED_HOSTS", "127.0.0.1,localhost").split(",") if host.strip()]
@@ -51,3 +53,4 @@ LOGIN_REDIRECT_URL = "workspace"
 LOGOUT_REDIRECT_URL = "home"
 CAREER_OLLAMA_MODEL = os.environ.get("CAREER_OLLAMA_MODEL", "qwen2.5:3b")
 CAREER_SKILL_KEYWORDS = [skill.strip().lower() for skill in os.environ.get("CAREER_SKILL_KEYWORDS", "").split(",") if skill.strip()] or None
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()

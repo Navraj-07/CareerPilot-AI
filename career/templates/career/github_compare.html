@@ -1,0 +1,15 @@
+{% extends "career/base.html" %}
+{% block title %}Compare repositories | GitHub Analyzer{% endblock %}
+{% block content %}
+<div class="workspace-shell repository-compare-shell"><main class="workspace-content repository-compare">
+  <div class="page-heading"><div><div class="section-kicker">PORTFOLIO COMPARISON</div><h1>Compare repositories</h1><p class="muted">Comparison uses only observable data from the saved public repository analysis.</p></div><a class="btn btn-outline" href="{% url 'workspace_section' section='github' %}">Back to GitHub Analyzer</a></div>
+  {% if repos %}<div class="comparison-table-wrap"><table class="comparison-table"><thead><tr><th>Dimension</th>{% for repo in repos %}<th>{{ repo.name }}</th>{% endfor %}</tr></thead><tbody>
+    <tr><th>Implementation depth</th>{% for repo in repos %}<td>{% if repo.dimensions.implementation_depth.score != None %}{{ repo.dimensions.implementation_depth.score }}/100{% else %}Unavailable{% endif %}</td>{% endfor %}</tr>
+    <tr><th>Code organization</th>{% for repo in repos %}<td>{% if repo.dimensions.code_quality.score != None %}{{ repo.dimensions.code_quality.score }}/100{% else %}Unavailable{% endif %}</td>{% endfor %}</tr>
+    <tr><th>Documentation</th>{% for repo in repos %}<td>{% if repo.dimensions.documentation.score != None %}{{ repo.dimensions.documentation.score }}/100{% else %}Unavailable{% endif %}</td>{% endfor %}</tr>
+    <tr><th>Testing evidence</th>{% for repo in repos %}<td>{% if repo.dimensions.testing.score != None %}{{ repo.dimensions.testing.score }}/100{% else %}Unavailable{% endif %}</td>{% endfor %}</tr>
+    <tr><th>Development activity</th>{% for repo in repos %}<td>{% if repo.dimensions.commit_history.score != None %}{{ repo.dimensions.commit_history.score }}/100{% else %}Unavailable{% endif %}</td>{% endfor %}</tr>
+    <tr><th>Technologies</th>{% for repo in repos %}<td>{{ repo.technologies|join:', ' }}</td>{% endfor %}</tr>
+  </tbody></table></div>{% else %}<article class="surface-card empty-state"><h3>Select two or more repositories</h3><p>Return to the GitHub Analyzer and select repositories in the comparison form.</p></article>{% endif %}
+</main></div>
+{% endblock %}

@@ -1,3 +1,6 @@
+import logging
+from datetime import timedelta
+
 from django.contrib import messages
 from django.contrib.auth import login, logout
 from django.contrib.auth.decorators import login_required
@@ -9,6 +12,9 @@ from django.db import transaction
 from django.views.decorators.http import require_POST
 from .models import (
     GitHubAnalysis,
+    GitHubSkillEvidence,
+    ProjectOriginalityScan,
+    ProjectSimilarityMatch,
     InterviewAnswer,
     InterviewSession,
     ResumeAnalysis,
@@ -18,9 +24,12 @@ from .models import (
 )
 from .services.resume import detect_skills, extract_pdf_text, extract_resume_sections
 from .services.matching import ROLE_PROFILES, analyze_match, recommend_alternative_roles
-from .services.github import fetch_github_profile
-from .services.ollama import create_roadmap
+from .services.github import GitHubNetworkError, GitHubRateLimitError, GitHubResponseError, fetch_github_profile, fetch_repository_for_originality
+from .services.ollama import create_roadmap, understand_repository, explain_originality, normalize_repository_summary
+from .services.originality import discover_public_matches, scan_repository
 from .services.interview import evaluate_answer, generate_interview_questions, summarize_interview
+
+logger = logging.getLogger(__name__)
 
 WORKSPACE_SECTIONS = {"overview", "resume", "github", "match", "roadmap", "interview", "progress"}
 
@@ -89,6 +98,7 @@ def workspace(request, section="overview"):
     if result:
         result = {**result, "resume_name": latest_analysis.resume_name, "sections": latest_analysis.sections}
     github = latest_github.profile_data if latest_github else None
+    github_analysis = latest_github.analysis_data if latest_github else None
     roadmap = latest_roadmap.content if latest_roadmap else None
     tasks = latest_roadmap.tasks.all() if latest_roadmap else []
     roadmap_weeks = [
@@ -116,6 +126,8 @@ def workspace(request, section="overview"):
         "selected_role": selected_role,
         "invalid_role": invalid_role,
         "github": github,
+        "github_analysis": github_analysis,
+        "github_history": request.user.github_analyses.all()[:5],
         "roadmap": roadmap,
         "roadmap_tasks": tasks,
         "roadmap_weeks": roadmap_weeks,
@@ -206,8 +218,26 @@ def analyze_github(request):
     profile, _ = StudentProfile.objects.get_or_create(user=request.user)
     role = analysis.role if analysis else profile.target_role
     try:
-        data = fetch_github_profile(username, role)
-        GitHubAnalysis.objects.create(user=request.user, username=username, profile_data=data)
+        data = fetch_github_profile(username, role, include_analysis=True)
+        analysis_data = data.pop("analysis", {})
+        # Match uses the union of declared and demonstrated public evidence once
+        # the repository inspection has completed; the original source remains
+        # available in analysis_data for transparent display.
+        data["portfolio_skills"] = sorted(set(data.get("portfolio_skills", [])) | set(analysis_data.get("demonstrated_skills", [])))
+        data["portfolio_skills_source"] = "Union of explicit public README/description mentions and inspected public source-code evidence."
+        ai_summaries = [understand_repository(repo) for repo in analysis_data.get("repositories", [])]
+        for repo, summary in zip(analysis_data.get("repositories", []), ai_summaries):
+            repo["ai_summary"] = normalize_repository_summary(summary)
+        record = GitHubAnalysis.objects.create(
+            user=request.user, username=username, profile_data=data, analysis_data=analysis_data,
+            authenticity_score=next((item.get("authenticity", {}).get("score") for item in analysis_data.get("repositories", []) if item.get("authenticity", {}).get("score") is not None), None),
+            ai_summary={"repositories": ai_summaries},
+            interview_questions=[question for summary in ai_summaries for question in summary.get("questions", [])][:12],
+        )
+        GitHubSkillEvidence.objects.bulk_create([
+            GitHubSkillEvidence(analysis=record, skill=item["skill"], source=item["source"], confidence=item["confidence"], evidence=item["evidence"])
+            for item in analysis_data.get("skills", [])
+        ])
         if analysis:
             analysis.match_data = analyze_match(
                 analysis.skills,
@@ -218,9 +248,100 @@ def analyze_github(request):
         profile.github_username = username
         profile.save(update_fields=["github_username"])
         messages.success(request, "Public GitHub profile analyzed.")
-    except (ValueError, ConnectionError):
-        messages.error(request, "GitHub could not analyze that profile. Check the username, connection, or API rate limit.")
+    except GitHubRateLimitError:
+        logger.exception("GitHub profile analysis rate-limited: username=%s user=%s", username, request.user.pk)
+        messages.error(request, "GitHub API rate limit reached. Add a GitHub token or try again after the quota resets.")
+    except GitHubNetworkError:
+        logger.exception("GitHub profile analysis network failure: username=%s user=%s", username, request.user.pk)
+        messages.error(request, "GitHub could not be reached. Check your connection and try again.")
+    except GitHubResponseError as exc:
+        logger.exception("GitHub profile analysis response error: username=%s user=%s", username, request.user.pk)
+        messages.error(request, str(exc))
+    except (ValueError, ConnectionError) as exc:
+        logger.exception("GitHub profile analysis validation failure: username=%s user=%s", username, request.user.pk)
+        messages.error(request, str(exc) or "GitHub returned an invalid response.")
+    except Exception:
+        logger.exception("Unexpected GitHub profile analysis error: username=%s user=%s", username, request.user.pk)
+        messages.error(request, "GitHub analysis encountered an internal error. The traceback was logged for diagnosis.")
     return redirect("workspace_section", section="github")
+
+
+@login_required
+def github_repository_detail(request, repository):
+    analysis = request.user.github_analyses.first()
+    if not analysis:
+        messages.info(request, "Analyze a GitHub profile before opening repository details.")
+        return redirect("workspace_section", section="github")
+    repo = next((item for item in analysis.analysis_data.get("repositories", []) if item.get("name") == repository), None)
+    if repo is None:
+        messages.error(request, "That repository is not available in your saved public analysis.")
+        return redirect("workspace_section", section="github")
+    repo = dict(repo)
+    if isinstance(repo.get("ai_summary"), dict):
+        repo["ai_summary"] = normalize_repository_summary(repo["ai_summary"])
+    latest_scan = ProjectOriginalityScan.objects.filter(user=request.user, github_analysis=analysis, repository_name=repository).prefetch_related("matches").first()
+    if request.method == "POST":
+        fresh_scan = request.POST.get("fresh_scan") == "1"
+        if latest_scan and latest_scan.status == "COMPLETED" and not fresh_scan and latest_scan.created_at >= timezone.now() - timedelta(minutes=15):
+            messages.info(request, "A recent completed originality scan was reused. Choose a fresh scan only when new public evidence is needed.")
+            return redirect(f"{reverse('github_repository_detail', kwargs={'repository': repository})}?scan={latest_scan.pk}")
+        def save_failed_scan(message, coverage=None):
+            return ProjectOriginalityScan.objects.create(
+                user=request.user, github_analysis=analysis, repository_name=repository,
+                repository_url=repo.get("url") or "", status="FAILED", error_message=message,
+                coverage=coverage or {"status": "failed", "repositories_examined": 0, "files_compared": 0, "matches_found": 0},
+            )
+        try:
+            snapshot = fetch_repository_for_originality(analysis.username, repository)
+            discovered = discover_public_matches(snapshot, analysis.username)
+            scan_data = scan_repository(snapshot, snapshot.get("comparison_contents"), discovered)
+            ai_explanation = explain_originality(scan_data)
+            saved = ProjectOriginalityScan.objects.create(
+                user=request.user, github_analysis=analysis, repository_name=repository,
+                repository_url=repo.get("url") or "", origin_data=scan_data.get("origin", {}),
+                similarity_data={"matches": scan_data.get("matches", []), "potential_sources": scan_data.get("potential_sources", []), "assessment": scan_data.get("assessment")},
+                development_data=scan_data.get("development", {}), assessment={"category": scan_data.get("assessment")},
+                ai_explanation=ai_explanation, coverage=scan_data.get("coverage", {}), status="COMPLETED",
+            )
+            ProjectSimilarityMatch.objects.bulk_create([
+                ProjectSimilarityMatch(scan=saved, source_kind=item.get("source_kind", "local_scan"), source_name=item.get("source_name", ""), source_url=item.get("source_url", ""), candidate_file=item.get("candidate_file", ""), source_file=item.get("source_file", ""), match_type=item.get("match_type", ""), similarity_score=item.get("score"), evidence=item.get("evidence", []))
+                for item in scan_data.get("matches", [])
+            ])
+            messages.success(request, "Originality and ownership scan completed from bounded public source evidence.")
+            return redirect(f"{reverse('github_repository_detail', kwargs={'repository': repository})}?scan={saved.pk}")
+        except GitHubRateLimitError as exc:
+            logger.exception("Originality scan hit the GitHub rate limit: user=%s repository=%s", request.user.pk, repository)
+            reset = f" Reset time: {exc.reset}." if exc.reset else ""
+            save_failed_scan(f"{exc} Resource: {exc.resource}.{reset}", {"status": "failed", "reason": "rate_limit", "resource": exc.resource, "limit": exc.limit, "remaining": exc.remaining, "reset": exc.reset, "repositories_examined": 0, "files_compared": 0, "matches_found": 0})
+            messages.error(request, f"GitHub {exc.resource} API quota is exhausted." + reset + " No originality result was saved; try again after the quota resets.")
+        except GitHubNetworkError:
+            logger.exception("Originality scan could not reach GitHub: user=%s repository=%s", request.user.pk, repository)
+            save_failed_scan("GitHub could not be reached while scanning this repository.")
+            messages.error(request, "GitHub could not be reached while scanning this repository. No originality result was saved.")
+        except GitHubResponseError as exc:
+            logger.exception("GitHub rejected an originality scan: user=%s repository=%s", request.user.pk, repository)
+            save_failed_scan(str(exc))
+            messages.error(request, f"GitHub could not provide the public source data: {exc}")
+        except (ConnectionError, ValueError, KeyError, TypeError):
+            logger.exception("Originality scan failed during source processing: user=%s repository=%s", request.user.pk, repository)
+            save_failed_scan("The public source data could not be processed.")
+            messages.error(request, "The public source data could not be processed. No originality result was saved.")
+        except Exception:
+            logger.exception("Unexpected originality scan failure: user=%s repository=%s", request.user.pk, repository)
+            save_failed_scan("The originality scan encountered an internal error.")
+            messages.error(request, "The originality scan encountered an internal error. No originality result was saved.")
+    latest_scan = ProjectOriginalityScan.objects.filter(user=request.user, github_analysis=analysis, repository_name=repository).prefetch_related("matches").first()
+    return render(request, "career/repository_detail.html", {"repo": repo, "github": analysis.profile_data, "analysis": analysis, "originality_scan": latest_scan})
+
+
+@login_required
+def github_compare(request):
+    analysis = request.user.github_analyses.first()
+    if not analysis:
+        return redirect("workspace_section", section="github")
+    names = request.GET.getlist("repo") or request.POST.getlist("repo")
+    repos = [item for item in analysis.analysis_data.get("repositories", []) if item.get("name") in names[:4]]
+    return render(request, "career/github_compare.html", {"repos": repos, "github": analysis.profile_data})
 
 @login_required
 @require_POST
