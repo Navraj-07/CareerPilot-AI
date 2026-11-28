@@ -51,7 +51,8 @@ document.addEventListener('submit', function (event) {
   if (button) {
     button.disabled = true;
     const action = form.getAttribute('action') || '';
-    const label = action.endsWith('/analyze/') ? 'Analyzing resume…' :
+    const label = action.endsWith('/resume-builder/') ? 'Generating resume with local AI…' :
+      action.endsWith('/analyze/') ? 'Analyzing resume…' :
       action.endsWith('/github/') ? 'Analyzing profile…' :
       action.endsWith('/roadmap/') ? 'Building your roadmap…' : 'Please wait…';
     button.innerHTML = '<span class="spinner-border spinner-border-sm me-2" aria-hidden="true"></span>' + label;

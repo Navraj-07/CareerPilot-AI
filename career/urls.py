@@ -1,5 +1,6 @@
 from django.urls import path
 from . import views
+from . import resume_builder_views
 
 urlpatterns = [
     path("", views.home, name="home"),
@@ -8,6 +9,8 @@ urlpatterns = [
     path("accounts/logout/", views.logout_view, name="logout"),
     path("workspace/", views.workspace, name="workspace"),
     path("workspace/<str:section>/", views.workspace, name="workspace_section"),
+    path("resume-builder/", resume_builder_views.resume_builder, name="resume_builder"),
+    path("resume-builder/download/", resume_builder_views.download_resume_pdf, name="resume_builder_pdf"),
     path("analyze/", views.analyze_resume, name="analyze_resume"),
     path("github/", views.analyze_github, name="analyze_github"),
     path("roadmap/", views.generate_roadmap, name="generate_roadmap"),

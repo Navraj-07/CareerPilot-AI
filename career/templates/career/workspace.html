@@ -7,6 +7,7 @@
     <nav class="side-nav" aria-label="Career workspace">
       <a class="side-link {% if section == 'overview' %}active{% endif %}" href="{% url 'workspace' %}"><i class="bi bi-grid-1x2-fill"></i>Overview</a>
       <a class="side-link {% if section == 'resume' %}active{% endif %}" href="{% url 'workspace_section' section='resume' %}"><i class="bi bi-file-earmark-person"></i>Resume Analyzer</a>
+      <a class="side-link" href="{% url 'resume_builder' %}"><i class="bi bi-file-earmark-richtext"></i>AI Resume Builder</a>
       <a class="side-link {% if section == 'github' %}active{% endif %}" href="{% url 'workspace_section' section='github' %}"><i class="bi bi-github"></i>GitHub Analyzer</a>
       <a class="side-link {% if section == 'match' %}active{% endif %}" href="{% url 'workspace_section' section='match' %}"><i class="bi bi-bullseye"></i>Career Match</a>
       <a class="side-link {% if section == 'roadmap' %}active{% endif %}" href="{% url 'workspace_section' section='roadmap' %}"><i class="bi bi-map"></i>Learning Roadmap</a>
