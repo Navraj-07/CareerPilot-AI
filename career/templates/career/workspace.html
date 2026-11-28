@@ -9,6 +9,7 @@
       <a class="side-link {% if section == 'resume' %}active{% endif %}" href="{% url 'workspace_section' section='resume' %}"><i class="bi bi-file-earmark-person"></i>Resume Analyzer</a>
       <a class="side-link {% if section == 'github' %}active{% endif %}" href="{% url 'workspace_section' section='github' %}"><i class="bi bi-github"></i>GitHub Analyzer</a>
       <a class="side-link {% if section == 'match' %}active{% endif %}" href="{% url 'workspace_section' section='match' %}"><i class="bi bi-bullseye"></i>Career Match</a>
+      <a class="side-link {% if section == 'recommendations' %}active{% endif %}" href="{% url 'workspace_section' section='recommendations' %}"><i class="bi bi-stars"></i>AI Recommendations</a>
       <a class="side-link {% if section == 'roadmap' %}active{% endif %}" href="{% url 'workspace_section' section='roadmap' %}"><i class="bi bi-map"></i>Learning Roadmap</a>
       <a class="side-link {% if section == 'interview' %}active{% endif %}" href="{% url 'workspace_section' section='interview' %}"><i class="bi bi-chat-square-text"></i>Mock Interview</a>
       <a class="side-link {% if section == 'progress' %}active{% endif %}" href="{% url 'workspace_section' section='progress' %}"><i class="bi bi-graph-up-arrow"></i>My Progress</a>
@@ -68,6 +69,62 @@
       </section>
       {% endif %}
       {% if result %}<article class="surface-card dashboard-match"><div><div class="section-kicker">LATEST ROLE MATCH · {{ result.match_category }}</div><h2>{{ result.role }}</h2><p class="muted">{% if result.perfect_match %}All mandatory skills were found in your resume or explicit public project descriptions.{% else %}{{ result.missing_skills|length }} mandatory skill{{ result.missing_skills|length|pluralize }} to prioritize next.{% endif %}</p></div><div class="dashboard-match-score"><strong>{{ result.score }}%</strong><span>indicative compatibility</span></div><div class="dashboard-match-skills"><b>Matched skills</b><div class="tag-list">{% for skill in result.matched_skills|slice:":6" %}<span class="skill-tag skill-good">{{ skill }}</span>{% empty %}<span class="muted">No mandatory skills detected yet.</span>{% endfor %}</div></div><a class="btn btn-outline-light" href="{% url 'workspace_section' section='match' %}">Review match <i class="bi bi-arrow-right"></i></a></article>{% endif %}
+      <section class="surface-card rec-section" aria-labelledby="ai-recommendations-heading">
+        <div class="rec-section-header">
+          <div class="rec-heading-title">
+            <span class="rec-spark-icon"><i class="bi bi-stars"></i></span>
+            <div>
+              <h2 id="ai-recommendations-heading">AI Recommendations for You</h2>
+              <p class="muted">{% if recommendation_set %}Courses, tutorials, and documentation tailored to your {{ recommendation_set.role }} missing skills · {{ recommendation_set.source }}{% else %}Analyze a resume to unlock personalized courses, tutorials, and documentation.{% endif %}</p>
+            </div>
+          </div>
+          <a class="btn btn-outline-light btn-sm rec-view-all" href="{% url 'workspace_section' section='recommendations' %}"><i class="bi bi-chevron-right"></i> View All</a>
+        </div>
+        {% if overview_recommendations %}
+          <div class="rec-grid">
+            {% for item in overview_recommendations %}
+              <article class="rec-card {% if item.status == 'completed' %}is-completed{% endif %}">
+                <div class="rec-card-top">
+                  <span class="rec-type rec-type-{{ item.resource_type }}">
+                    {% if item.resource_type == 'course' %}<i class="bi bi-mortarboard"></i> Course
+                    {% elif item.resource_type == 'tutorial' %}<i class="bi bi-play-circle"></i> Tutorial
+                    {% else %}<i class="bi bi-file-earmark-code"></i> Documentation{% endif %}
+                  </span>
+                  <span class="rec-badge {% if item.status == 'completed' %}is-done{% endif %}">
+                    {% if item.status == 'completed' %}<i class="bi bi-check-circle-fill"></i> Completed{% else %}<i class="bi bi-stars"></i> Recommended{% endif %}
+                  </span>
+                </div>
+                <h3>{{ item.title }}</h3>
+                <p class="rec-desc">{{ item.description }}</p>
+                {% if item.reason %}<p class="rec-reason">{{ item.reason }}</p>{% endif %}
+                <div class="rec-meta">
+                  <span><i class="bi bi-clock"></i> {{ item.duration|default:'30m' }}</span>
+                  <span class="rec-skill-dot"><i></i> {{ item.skill }}</span>
+                  <span class="rec-difficulty difficulty-{{ item.difficulty|lower }}">{{ item.difficulty }}</span>
+                </div>
+                <div class="rec-tags">{% for tag in item.tags|slice:":3" %}<span class="rec-tag">{{ tag }}</span>{% endfor %}</div>
+                <div class="rec-actions">
+                  <a class="btn btn-primary rec-cta" href="{{ item.url }}" target="_blank" rel="noopener noreferrer"><i class="bi bi-book"></i> Start Learning</a>
+                  <form method="post" action="{% url 'update_recommendation_status' item_id=item.id %}" class="rec-status-form">
+                    {% csrf_token %}
+                    <input type="hidden" name="next" value="overview">
+                    <button type="submit" class="btn btn-outline-light rec-check-btn {% if item.status == 'completed' %}is-done{% endif %}" title="{% if item.status == 'completed' %}Mark incomplete{% else %}Mark completed{% endif %}" aria-label="{% if item.status == 'completed' %}Mark incomplete{% else %}Mark completed{% endif %}">
+                      <i class="bi {% if item.status == 'completed' %}bi-check-circle-fill{% else %}bi-check-circle{% endif %}"></i>
+                    </button>
+                  </form>
+                </div>
+              </article>
+            {% endfor %}
+          </div>
+        {% else %}
+          <div class="empty-state rec-empty">
+            <i class="bi bi-stars"></i>
+            <h3>Personalized learning starts with your skill gaps.</h3>
+            <p>Upload a resume to receive curated courses, tutorials, and official documentation matched to your missing skills.</p>
+            <a class="btn btn-primary" href="{% url 'workspace_section' section='resume' %}">Analyze a resume <i class="bi bi-arrow-right"></i></a>
+          </div>
+        {% endif %}
+      </section>
       <div class="overview-grid">
         <article class="surface-card chart-card"><div class="card-heading"><div><div class="section-kicker">SKILL COVERAGE</div><h2>Role alignment</h2></div><a href="{% url 'workspace_section' section='match' %}" class="subtle-link">View breakdown <i class="bi bi-arrow-right"></i></a></div>{% if result %}<div class="chart-box"><canvas id="matchChart" aria-label="Matched and missing required skills"></canvas></div>{% else %}<div class="empty-chart"><i class="bi bi-bar-chart-line"></i><p>Your role alignment chart will appear after resume analysis.</p></div>{% endif %}</article>
         <article class="surface-card chart-card"><div class="card-heading"><div><div class="section-kicker">PREPARATION</div><h2>Learning progress</h2></div><a href="{% url 'workspace_section' section='roadmap' %}" class="subtle-link">Open roadmap <i class="bi bi-arrow-right"></i></a></div>{% if roadmap %}<div class="progress-chart-layout"><div class="progress-donut"><canvas id="progressChart" aria-label="Completed roadmap tasks"></canvas><strong>{{ metrics.roadmap_progress }}<small>%</small></strong></div><div><h3>{{ roadmap_tasks|length }} tasks</h3><p class="muted">{{ chart_data.completed_tasks }} completed across your saved plan.</p></div></div>{% else %}<div class="empty-chart"><i class="bi bi-signpost-split"></i><p>Generate a roadmap to start tracking weekly progress.</p></div>{% endif %}</article>
@@ -191,11 +248,14 @@
                 <li><span>{{ item.skill }}</span><small>{{ item.priority }} priority · Step {{ item.sequence }}</small></li>
               {% endfor %}
             </ol>
-            <form method="post" action="{% url 'generate_roadmap' %}">
-              {% csrf_token %}
-              <input type="hidden" name="role" value="{{ result.role }}">
-              <button class="btn btn-primary" type="submit">Generate a personalized learning roadmap <i class="bi bi-arrow-right"></i></button>
-            </form>
+            <div class="opportunity-actions">
+              <form method="post" action="{% url 'generate_roadmap' %}">
+                {% csrf_token %}
+                <input type="hidden" name="role" value="{{ result.role }}">
+                <button class="btn btn-primary" type="submit">Generate a personalized learning roadmap <i class="bi bi-arrow-right"></i></button>
+              </form>
+              <a class="btn btn-outline-light" href="{% url 'workspace_section' section='recommendations' %}"><i class="bi bi-stars"></i> View AI Recommendations</a>
+            </div>
           </div>
         {% endif %}
         <a class="btn btn-outline-light match-back-action" href="{% url 'workspace' %}">Back to Career Opportunities</a>
@@ -203,6 +263,91 @@
       </article>
       {% endif %}
       {% if result and not invalid_role %}<div class="match-hero surface-card"><div><div class="section-kicker">{{ result.role }}</div><h2>Your skills line up at</h2><p>{{ result.score_explanation }}</p></div><div class="match-score"><strong>{{ result.score }}<small>%</small></strong><span>indicative skill match</span></div></div><div class="content-grid match-grid"><article class="surface-card"><div class="section-kicker">REQUIRED SKILLS</div><h2>Skill-by-skill comparison</h2><div class="comparison-list">{% for item in result.skill_breakdown %}{% if item.category == 'Required' %}<div class="comparison-row"><span>{{ item.skill }}</span><span class="comparison-status {% if item.matched %}is-matched{% else %}is-missing{% endif %}">{% if item.matched %}<i class="bi bi-check2-circle"></i> Matched{% else %}<i class="bi bi-plus-circle"></i> To build{% endif %}</span></div>{% endif %}{% endfor %}</div></article><article class="surface-card"><div class="section-kicker">YOUR PROFILE</div><h2>Strengths and opportunities</h2><h3>Matched required <span>{{ result.matched_skills|length }}</span></h3><div class="tag-list">{% for skill in result.matched_skills %}<span class="skill-tag skill-good">{{ skill }}</span>{% empty %}<p class="muted">No required skills detected.</p>{% endfor %}</div><h3 class="mt-4">Missing required <span>{{ result.missing_skills|length }}</span></h3><div class="tag-list">{% for skill in result.missing_skills %}<span class="skill-tag skill-gap">{{ skill }}</span>{% endfor %}</div><h3 class="mt-4">Preferred skills <span>{{ result.preferred_skills|length }} present</span></h3><div class="tag-list">{% for skill in result.preferred_skills %}<span class="skill-tag skill-preferred">{{ skill }}</span>{% empty %}<p class="muted">No preferred skills detected yet.</p>{% endfor %}</div></article></div><div class="content-grid"><article class="surface-card"><div class="section-kicker">SUGGESTED PROOF</div><h2>Projects to make your skills visible</h2>{% for project in result.suggested_projects %}<div class="list-line"><i class="bi bi-arrow-up-right-circle"></i>{{ project }}</div>{% endfor %}</article><article class="surface-card"><div class="section-kicker">INTERVIEW PREP</div><h2>Topics to practise</h2>{% for topic in result.interview_topics %}<span class="skill-tag">{{ topic }}</span>{% endfor %}</article></div>{% elif not invalid_role %}<article class="surface-card empty-state"><i class="bi bi-bullseye"></i><h3>Start with a resume analysis.</h3><p>Choose one of five role profiles and see matched, missing, and preferred skills with the scoring method explained.</p><a class="btn btn-primary" href="{% url 'workspace_section' section='resume' %}">Analyze a resume</a></article>{% endif %}
+
+    {% elif section == 'recommendations' %}
+      <div class="page-heading">
+        <div>
+          <div class="section-kicker">PERSONALIZED LEARNING</div>
+          <h1>AI Recommendations for You</h1>
+          <p class="muted">{% if recommendation_set %}Recommended courses, tutorials, and official documentation for your {{ recommendation_set.role }} missing skills · {{ recommendation_set.source }}{% else %}Courses, tutorials, and documentation tailored to close your target role skill gaps.{% endif %}</p>
+        </div>
+        {% if result %}
+          <form method="post" action="{% url 'generate_recommendations' %}">
+            {% csrf_token %}
+            <button type="submit" class="btn btn-primary"><i class="bi bi-stars"></i> Refresh AI Recommendations</button>
+          </form>
+        {% endif %}
+      </div>
+      {% if recommendations %}
+        <div class="metric-grid rec-metrics">
+          <article class="metric-card metric-primary"><span>Total recommendations</span><strong>{{ recommendation_counts.all }}</strong><div class="metric-foot">{{ recommendation_set.role }}</div></article>
+          <article class="metric-card"><span>Courses</span><strong>{{ recommendation_counts.course }}</strong><div class="metric-foot">Structured curricula</div></article>
+          <article class="metric-card"><span>Tutorials</span><strong>{{ recommendation_counts.tutorial }}</strong><div class="metric-foot">Hands-on guides</div></article>
+          <article class="metric-card"><span>Documentation</span><strong>{{ recommendation_counts.documentation }}</strong><div class="metric-foot">{{ recommendation_counts.completed }} completed</div></article>
+        </div>
+        <article class="surface-card rec-section">
+          <div class="rec-toolbar">
+            <div class="rec-filter-group" role="tablist" aria-label="Filter recommendations by format">
+              <button type="button" class="rec-filter-btn is-active" data-rec-type="all">All <span>{{ recommendation_counts.all }}</span></button>
+              <button type="button" class="rec-filter-btn" data-rec-type="course"><i class="bi bi-mortarboard"></i> Courses <span>{{ recommendation_counts.course }}</span></button>
+              <button type="button" class="rec-filter-btn" data-rec-type="tutorial"><i class="bi bi-play-circle"></i> Tutorials <span>{{ recommendation_counts.tutorial }}</span></button>
+              <button type="button" class="rec-filter-btn" data-rec-type="documentation"><i class="bi bi-file-earmark-code"></i> Documentation <span>{{ recommendation_counts.documentation }}</span></button>
+            </div>
+            {% if recommendation_skills %}
+              <div class="rec-skill-filters" aria-label="Filter recommendations by skill">
+                <button type="button" class="rec-skill-pill is-active" data-rec-skill="all">All skills</button>
+                {% for skill in recommendation_skills %}
+                  <button type="button" class="rec-skill-pill" data-rec-skill="{{ skill }}">{{ skill }}</button>
+                {% endfor %}
+              </div>
+            {% endif %}
+          </div>
+          <div class="rec-grid" id="recommendations-grid">
+            {% for item in recommendations %}
+              <article class="rec-card {% if item.status == 'completed' %}is-completed{% endif %}" data-type="{{ item.resource_type }}" data-skill="{{ item.skill }}">
+                <div class="rec-card-top">
+                  <span class="rec-type rec-type-{{ item.resource_type }}">
+                    {% if item.resource_type == 'course' %}<i class="bi bi-mortarboard"></i> Course
+                    {% elif item.resource_type == 'tutorial' %}<i class="bi bi-play-circle"></i> Tutorial
+                    {% else %}<i class="bi bi-file-earmark-code"></i> Documentation{% endif %}
+                  </span>
+                  <span class="rec-badge {% if item.status == 'completed' %}is-done{% endif %}">
+                    {% if item.status == 'completed' %}<i class="bi bi-check-circle-fill"></i> Completed{% else %}<i class="bi bi-stars"></i> Recommended{% endif %}
+                  </span>
+                </div>
+                <h3>{{ item.title }}</h3>
+                {% if item.provider %}<div class="rec-provider">{{ item.provider }} · {% if item.priority == 'required' %}Required gap{% elif item.priority == 'preferred' %}Preferred skill{% else %}Role mastery{% endif %}</div>{% endif %}
+                <p class="rec-desc">{{ item.description }}</p>
+                {% if item.reason %}<p class="rec-reason">{{ item.reason }}</p>{% endif %}
+                <div class="rec-meta">
+                  <span><i class="bi bi-clock"></i> {{ item.duration|default:'30m' }}</span>
+                  <span class="rec-skill-dot"><i></i> {{ item.skill }}</span>
+                  <span class="rec-difficulty difficulty-{{ item.difficulty|lower }}">{{ item.difficulty }}</span>
+                </div>
+                <div class="rec-tags">{% for tag in item.tags|slice:":3" %}<span class="rec-tag">{{ tag }}</span>{% endfor %}</div>
+                <div class="rec-actions">
+                  <a class="btn btn-primary rec-cta" href="{{ item.url }}" target="_blank" rel="noopener noreferrer"><i class="bi bi-book"></i> Start Learning</a>
+                  <form method="post" action="{% url 'update_recommendation_status' item_id=item.id %}" class="rec-status-form">
+                    {% csrf_token %}
+                    <input type="hidden" name="next" value="recommendations">
+                    <button type="submit" class="btn btn-outline-light rec-check-btn {% if item.status == 'completed' %}is-done{% endif %}" title="{% if item.status == 'completed' %}Mark incomplete{% else %}Mark completed{% endif %}" aria-label="{% if item.status == 'completed' %}Mark incomplete{% else %}Mark completed{% endif %}">
+                      <i class="bi {% if item.status == 'completed' %}bi-check-circle-fill{% else %}bi-check-circle{% endif %}"></i>
+                    </button>
+                  </form>
+                </div>
+              </article>
+            {% endfor %}
+          </div>
+          <div class="empty-inline d-none" id="rec-filter-empty">No recommendations match that format and skill filter. Try selecting All skills or All formats.</div>
+        </article>
+      {% else %}
+        <article class="surface-card empty-state">
+          <i class="bi bi-stars"></i>
+          <h3>Personalized AI recommendations await.</h3>
+          <p>Analyze your resume first so CareerPilot AI can match courses, tutorials, and documentation to your exact missing skills.</p>
+          <a class="btn btn-primary" href="{% url 'workspace_section' section='resume' %}">Analyze a resume <i class="bi bi-arrow-right"></i></a>
+        </article>
+      {% endif %}
 
     {% elif section == 'roadmap' %}
       <div class="page-heading"><div><div class="section-kicker">FOUR WEEKS, BUILT AROUND YOU</div><h1>Learning Roadmap</h1><p class="muted">Local Qwen inference when available, with a built-in free fallback.</p></div>{% if result and not result.perfect_match %}<form method="post" action="{% url 'generate_roadmap' %}">{% csrf_token %}<button type="submit" class="btn btn-primary">{% if roadmap %}Generate a new plan{% else %}Create my roadmap{% endif %} <i class="bi bi-arrow-repeat"></i></button></form>{% endif %}</div>
@@ -291,5 +436,38 @@ const progressCanvas = document.getElementById('progressChart');
 if (progressCanvas) new Chart(progressCanvas, {type: 'doughnut', data: {labels: ['Complete', 'Remaining'], datasets: [{data: [chartData.completed_tasks, chartData.open_tasks], backgroundColor: [cyan, '#344057'], borderWidth: 0}]}, options: {maintainAspectRatio: false, cutout: '78%', plugins: {tooltip: chartTooltip, legend: {display: false}}}});
 const progressBarCanvas = document.getElementById('progressBarChart');
 if (progressBarCanvas) new Chart(progressBarCanvas, {type: 'bar', data: {labels: ['Completed', 'In progress'], datasets: [{data: [chartData.completed_tasks, chartData.open_tasks], backgroundColor: [cyan, blue], borderRadius: 4, maxBarThickness: 48}]}, options: {maintainAspectRatio: false, plugins: {tooltip: chartTooltip, legend: {display: false}}, scales: {x: {ticks: {color: text}, grid: {display: false}}, y: {beginAtZero: true, ticks: {precision: 0, color: text}, grid: {color: grid}}}}});
+
+const recGrid = document.getElementById('recommendations-grid');
+if (recGrid) {
+  let activeType = 'all';
+  let activeSkill = 'all';
+  const cards = Array.from(recGrid.querySelectorAll('.rec-card'));
+  const emptyNotice = document.getElementById('rec-filter-empty');
+  const applyRecFilters = () => {
+    let visible = 0;
+    cards.forEach((card) => {
+      const matchesType = activeType === 'all' || card.dataset.type === activeType;
+      const matchesSkill = activeSkill === 'all' || card.dataset.skill === activeSkill;
+      const show = matchesType && matchesSkill;
+      card.classList.toggle('d-none', !show);
+      if (show) visible += 1;
+    });
+    if (emptyNotice) emptyNotice.classList.toggle('d-none', visible > 0);
+  };
+  document.querySelectorAll('[data-rec-type]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      activeType = btn.dataset.recType;
+      document.querySelectorAll('[data-rec-type]').forEach((item) => item.classList.toggle('is-active', item === btn));
+      applyRecFilters();
+    });
+  });
+  document.querySelectorAll('[data-rec-skill]').forEach((pill) => {
+    pill.addEventListener('click', () => {
+      activeSkill = pill.dataset.recSkill;
+      document.querySelectorAll('[data-rec-skill]').forEach((item) => item.classList.toggle('is-active', item === pill));
+      applyRecFilters();
+    });
+  });
+}
 </script>
 {% endblock %}

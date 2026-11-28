@@ -11,6 +11,8 @@ from .models import (
     GitHubAnalysis,
     InterviewAnswer,
     InterviewSession,
+    RecommendationItem,
+    RecommendationSet,
     ResumeAnalysis,
     Roadmap,
     RoadmapTask,
@@ -21,8 +23,43 @@ from .services.matching import ROLE_PROFILES, analyze_match, recommend_alternati
 from .services.github import fetch_github_profile
 from .services.ollama import create_roadmap
 from .services.interview import evaluate_answer, generate_interview_questions, summarize_interview
+from .services.recommendations import create_recommendations
 
-WORKSPACE_SECTIONS = {"overview", "resume", "github", "match", "roadmap", "interview", "progress"}
+WORKSPACE_SECTIONS = {"overview", "resume", "github", "match", "recommendations", "roadmap", "interview", "progress"}
+
+
+def _save_recommendations_for_user(user, analysis_record, github_record=None, *, use_ai=True):
+    github_data = github_record.profile_data if github_record else None
+    github_skills = github_data.get("portfolio_skills", []) if github_data else []
+    match_data = analysis_record.match_data or analyze_match(
+        analysis_record.skills, analysis_record.role, github_skills
+    )
+    generated = create_recommendations(match_data, github_data, use_ai=use_ai)
+    rec_set = RecommendationSet.objects.create(
+        user=user,
+        resume_analysis=analysis_record,
+        role=analysis_record.role,
+        source=generated["source"],
+    )
+    RecommendationItem.objects.bulk_create([
+        RecommendationItem(
+            recommendation_set=rec_set,
+            position=position,
+            skill=item["skill"],
+            priority=item["priority"],
+            resource_type=item["type"],
+            title=item["title"][:200],
+            provider=item.get("provider", "")[:120],
+            description=item["description"],
+            reason=item.get("reason", ""),
+            url=item["url"][:500],
+            duration=item.get("duration", "")[:40],
+            difficulty=item.get("difficulty", "Beginner")[:20],
+            tags=item.get("tags", []),
+        )
+        for position, item in enumerate(generated["items"], start=1)
+    ])
+    return rec_set
 
 def home(request):
     if request.user.is_authenticated:
@@ -66,6 +103,13 @@ def workspace(request, section="overview"):
     profile, _ = StudentProfile.objects.get_or_create(user=request.user)
     latest_analysis = request.user.resume_analyses.first()
     latest_github = request.user.github_analyses.first()
+    latest_recommendations = request.user.recommendation_sets.first()
+    if latest_analysis and (
+        not latest_recommendations or latest_recommendations.resume_analysis_id != latest_analysis.id
+    ):
+        latest_recommendations = _save_recommendations_for_user(
+            request.user, latest_analysis, latest_github, use_ai=False
+        )
     latest_roadmap = request.user.roadmaps.first()
     selected_session_id = request.GET.get("session")
     if selected_session_id:
@@ -101,6 +145,15 @@ def workspace(request, section="overview"):
     completed_interviews = request.user.interview_sessions.filter(status="completed")
     completed_interview = completed_interviews.first()
     completed_scores = [item.summary.get("score", 0) for item in completed_interviews if isinstance(item.summary.get("score"), (int, float))]
+    recommendation_items = list(latest_recommendations.items.all()) if latest_recommendations else []
+    recommendation_skills = list(dict.fromkeys(item.skill for item in recommendation_items))
+    recommendation_counts = {
+        "all": len(recommendation_items),
+        "course": sum(1 for item in recommendation_items if item.resource_type == "course"),
+        "tutorial": sum(1 for item in recommendation_items if item.resource_type == "tutorial"),
+        "documentation": sum(1 for item in recommendation_items if item.resource_type == "documentation"),
+        "completed": sum(1 for item in recommendation_items if item.status == "completed"),
+    }
     match_data = result or {}
     alternatives = recommend_alternative_roles(
         latest_analysis.skills,
@@ -116,6 +169,11 @@ def workspace(request, section="overview"):
         "selected_role": selected_role,
         "invalid_role": invalid_role,
         "github": github,
+        "recommendation_set": latest_recommendations,
+        "recommendations": recommendation_items,
+        "overview_recommendations": recommendation_items[:6],
+        "recommendation_skills": recommendation_skills,
+        "recommendation_counts": recommendation_counts,
         "roadmap": roadmap,
         "roadmap_tasks": tasks,
         "roadmap_weeks": roadmap_weeks,
@@ -179,7 +237,7 @@ def analyze_resume(request):
         github_skills = github_record.profile_data.get("portfolio_skills", []) if github_record else []
         result = analyze_match(skills, role, github_skills)
         sections = extract_resume_sections(text)
-        ResumeAnalysis.objects.create(
+        analysis_record = ResumeAnalysis.objects.create(
             user=request.user,
             role=role,
             resume_name=uploaded.name[:255],
@@ -190,6 +248,9 @@ def analyze_resume(request):
         profile, _ = StudentProfile.objects.get_or_create(user=request.user)
         profile.target_role = role
         profile.save(update_fields=["target_role"])
+        _save_recommendations_for_user(
+            request.user, analysis_record, request.user.github_analyses.first(), use_ai=True
+        )
         messages.success(request, "Resume analyzed successfully.")
     except (ValueError, OSError):
         messages.error(request, "Could not read this PDF. Please use a readable, text-based PDF under 5 MB.")
@@ -207,7 +268,7 @@ def analyze_github(request):
     role = analysis.role if analysis else profile.target_role
     try:
         data = fetch_github_profile(username, role)
-        GitHubAnalysis.objects.create(user=request.user, username=username, profile_data=data)
+        github_record = GitHubAnalysis.objects.create(user=request.user, username=username, profile_data=data)
         if analysis:
             analysis.match_data = analyze_match(
                 analysis.skills,
@@ -215,12 +276,43 @@ def analyze_github(request):
                 data.get("portfolio_skills", []),
             )
             analysis.save(update_fields=["match_data"])
+            _save_recommendations_for_user(request.user, analysis, github_record, use_ai=False)
         profile.github_username = username
         profile.save(update_fields=["github_username"])
         messages.success(request, "Public GitHub profile analyzed.")
     except (ValueError, ConnectionError):
         messages.error(request, "GitHub could not analyze that profile. Check the username, connection, or API rate limit.")
     return redirect("workspace_section", section="github")
+
+@login_required
+@require_POST
+def generate_recommendations(request):
+    analysis_record = request.user.resume_analyses.first()
+    if not analysis_record or not analysis_record.match_data:
+        messages.error(request, "Analyze a resume first to get personalized recommendations.")
+        return redirect("workspace_section", section="recommendations")
+    github_record = request.user.github_analyses.first()
+    _save_recommendations_for_user(request.user, analysis_record, github_record, use_ai=True)
+    messages.success(request, "Personalized AI recommendations updated for your missing skills.")
+    return redirect("workspace_section", section="recommendations")
+
+
+@login_required
+@require_POST
+def update_recommendation_status(request, item_id):
+    item = get_object_or_404(RecommendationItem, pk=item_id, recommendation_set__user=request.user)
+    requested_status = request.POST.get("status", "").strip()
+    if requested_status in {"pending", "in_progress", "completed"}:
+        item.status = requested_status
+    else:
+        item.status = "pending" if item.status == "completed" else "completed"
+    item.completed_at = timezone.now() if item.status == "completed" else None
+    item.save(update_fields=["status", "completed_at"])
+    next_section = request.POST.get("next", "recommendations").strip()
+    if next_section not in {"overview", "recommendations"}:
+        next_section = "recommendations"
+    return redirect("workspace_section", section=next_section)
+
 
 @login_required
 @require_POST

@@ -1,19 +1,54 @@
 import json
 from unittest.mock import Mock, patch
 
-import pymupdf
 import requests
 from django.contrib.auth import get_user_model
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase
 from django.urls import reverse
 
-from .models import GitHubAnalysis, InterviewSession, ResumeAnalysis, Roadmap, RoadmapTask
+from .models import GitHubAnalysis, InterviewSession, RecommendationItem, RecommendationSet, ResumeAnalysis, Roadmap, RoadmapTask
 from .services.github import fetch_github_profile
 from .services.interview import evaluate_answer, interview_questions, generate_interview_questions, summarize_interview
 from .services.matching import ROLE_PROFILES, analyze_match, recommend_alternative_roles
 from .services.ollama import create_roadmap, generate_json
+from .services.recommendations import create_recommendations
 from .services.resume import detect_skills, extract_pdf_text, extract_resume_sections
+
+
+def _build_test_pdf(text):
+    lines = text.splitlines() or [""]
+    escaped = [
+        line.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        for line in lines
+    ]
+    ops = ["BT", "/F1 12 Tf", "72 720 Td", "14 TL"]
+    for idx, line in enumerate(escaped):
+        if idx > 0:
+            ops.append("T*")
+        ops.append(f"({line}) Tj")
+    ops.append("ET")
+    stream = "\n".join(ops).encode("latin-1")
+    objects = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n",
+        b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+        f"5 0 obj\n<< /Length {len(stream)} >>\nstream\n".encode("ascii") + stream + b"\nendstream\nendobj\n",
+    ]
+    output = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for obj in objects:
+        offsets.append(len(output))
+        output.extend(obj)
+    xref_start = len(output)
+    output.extend(f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode("ascii"))
+    for offset in offsets[1:]:
+        output.extend(f"{offset:010d} 00000 n \n".encode("ascii"))
+    output.extend(
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_start}\n%%EOF\n".encode("ascii")
+    )
+    return bytes(output)
 
 
 class ResumeServiceTests(TestCase):
@@ -25,11 +60,7 @@ class ResumeServiceTests(TestCase):
         )
 
     def test_extracts_pdf_text_and_named_sections(self):
-        document = pymupdf.open()
-        page = document.new_page()
-        page.insert_text((72, 72), "EDUCATION\nBSc Computer Science\nPROJECTS\nBuilt a Django REST API using Python")
-        pdf_bytes = document.tobytes()
-        document.close()
+        pdf_bytes = _build_test_pdf("EDUCATION\nBSc Computer Science\nPROJECTS\nBuilt a Django REST API using Python")
 
         text = extract_pdf_text(pdf_bytes)
         sections = extract_resume_sections(text)
@@ -389,11 +420,7 @@ class CareerViewTests(TestCase):
         self.assertIn(reverse("login"), response.url)
 
     def test_resume_upload_saves_analysis_without_saving_pdf(self):
-        document = pymupdf.open()
-        page = document.new_page()
-        page.insert_text((72, 72), "EDUCATION\nComputer Science\nSKILLS\nPython Django SQL REST API Git\nPROJECTS\nBuilt a Django REST API project with Python and SQL")
-        pdf_bytes = document.tobytes()
-        document.close()
+        pdf_bytes = _build_test_pdf("EDUCATION\nComputer Science\nSKILLS\nPython Django SQL REST API Git\nPROJECTS\nBuilt a Django REST API project with Python and SQL")
         self.client.force_login(self.user)
         upload = SimpleUploadedFile("resume.pdf", pdf_bytes, content_type="application/pdf")
 
@@ -604,7 +631,7 @@ class CareerViewTests(TestCase):
 
     def test_all_workspace_sections_render_for_authenticated_users(self):
         self.client.force_login(self.user)
-        for section in ("overview", "resume", "github", "match", "roadmap", "interview", "progress"):
+        for section in ("overview", "resume", "github", "match", "recommendations", "roadmap", "interview", "progress"):
             with self.subTest(section=section):
                 response = self.client.get(reverse("workspace_section", kwargs={"section": section}))
                 self.assertEqual(response.status_code, 200)
@@ -781,3 +808,130 @@ class CareerViewTests(TestCase):
         self.assertIn(f"session={new_session.id}", response.url)
         active = self.client.get(response.url)
         self.assertContains(active, "Frontend HTML question")
+
+    @patch("career.services.recommendations.generate_json", return_value=None)
+    def test_overview_and_recommendations_section_render_missing_skill_resources(self, _generate):
+        ResumeAnalysis.objects.create(
+            user=self.user,
+            role="Python Developer",
+            resume_name="resume.pdf",
+            skills=["python", "git"],
+            sections={},
+            match_data={},
+        )
+        self.client.force_login(self.user)
+
+        overview = self.client.get(reverse("workspace"))
+        self.assertEqual(overview.status_code, 200)
+        self.assertContains(overview, "AI Recommendations for You")
+        self.assertContains(overview, "View All")
+        self.assertContains(overview, "Start Learning")
+
+        rec_set = RecommendationSet.objects.get(user=self.user)
+        self.assertGreater(rec_set.items.count(), 0)
+        types = set(rec_set.items.values_list("resource_type", flat=True))
+        self.assertEqual(types, {"course", "tutorial", "documentation"})
+
+        page = self.client.get(reverse("workspace_section", kwargs={"section": "recommendations"}))
+        self.assertEqual(page.status_code, 200)
+        self.assertContains(page, "Refresh AI Recommendations")
+
+    @patch("career.services.recommendations.generate_json")
+    def test_refresh_recommendations_endpoint_uses_ai_personalization_and_persists(self, generate):
+        generate.return_value = {
+            "items": [
+                {"id": 1, "reason": "Prioritize SQL practice next for backend interviews."},
+                {"id": 0, "reason": "Start Django right after to apply Python OOP skills."},
+            ]
+        }
+        ResumeAnalysis.objects.create(
+            user=self.user,
+            role="Python Developer",
+            resume_name="resume.pdf",
+            skills=["python"],
+            sections={},
+            match_data=analyze_match(["python"], "Python Developer"),
+        )
+        self.client.force_login(self.user)
+
+        response = self.client.post(reverse("generate_recommendations"))
+        self.assertRedirects(response, reverse("workspace_section", kwargs={"section": "recommendations"}))
+
+        rec_set = RecommendationSet.objects.get(user=self.user)
+        self.assertTrue(rec_set.source.startswith("Ollama"))
+        first_item = rec_set.items.first()
+        self.assertEqual(first_item.reason, "Prioritize SQL practice next for backend interviews.")
+
+    def test_recommendation_status_toggle_is_scoped_to_owner(self):
+        analysis = ResumeAnalysis.objects.create(
+            user=self.user, role="Python Developer", resume_name="resume.pdf",
+            skills=["python"], sections={}, match_data=analyze_match(["python"], "Python Developer"),
+        )
+        rec_set = RecommendationSet.objects.create(
+            user=self.user, resume_analysis=analysis, role="Python Developer", source="Test",
+        )
+        item = RecommendationItem.objects.create(
+            recommendation_set=rec_set, position=1, skill="django", priority="required",
+            resource_type="course", title="Django Course", provider="DJ4E",
+            description="Learn Django.", url="https://www.dj4e.com/",
+            duration="6h+", difficulty="Beginner", tags=["django"],
+        )
+
+        self.client.force_login(self.other_user)
+        denied = self.client.post(reverse("update_recommendation_status", kwargs={"item_id": item.id}))
+        self.assertEqual(denied.status_code, 404)
+
+        self.client.force_login(self.user)
+        allowed = self.client.post(reverse("update_recommendation_status", kwargs={"item_id": item.id}))
+        self.assertRedirects(allowed, reverse("workspace_section", kwargs={"section": "recommendations"}))
+        item.refresh_from_db()
+        self.assertEqual(item.status, "completed")
+        self.assertIsNotNone(item.completed_at)
+
+
+class RecommendationServiceTests(TestCase):
+    @patch("career.services.recommendations.generate_json", return_value=None)
+    def test_creates_balanced_courses_tutorials_and_docs_for_missing_skills(self, _generate):
+        match = analyze_match(["python", "git"], "Python Developer")
+        result = create_recommendations(match)
+
+        self.assertTrue(result["source"].startswith("Built-in"))
+        self.assertTrue(result["items"])
+        types = {item["type"] for item in result["items"]}
+        self.assertEqual(types, {"course", "tutorial", "documentation"})
+        skills_covered = {item["skill"] for item in result["items"]}
+        self.assertTrue(skills_covered.issubset(set(match["missing_skills"]) | set(match["missing_preferred_skills"])))
+        self.assertTrue(all(item["url"].startswith("https://") for item in result["items"]))
+
+    @patch("career.services.recommendations.generate_json")
+    def test_ollama_personalizes_order_and_reasons_without_changing_verified_urls(self, generate):
+        match = analyze_match(["python"], "Python Developer")
+        baseline = create_recommendations(match, use_ai=False)
+        expected_url = baseline["items"][2]["url"]
+        generate.return_value = {
+            "items": [
+                {"id": 2, "reason": "High-leverage missing skill for Python backend roles."},
+                {"id": 0, "reason": "Core framework gap to build next."},
+            ]
+        }
+
+        result = create_recommendations(match, use_ai=True)
+
+        self.assertTrue(result["source"].startswith("Ollama"))
+        self.assertEqual(result["items"][0]["url"], expected_url)
+        self.assertEqual(result["items"][0]["reason"], "High-leverage missing skill for Python backend roles.")
+
+    @patch("career.services.recommendations.generate_json", return_value={"items": [{"id": 999, "reason": "bad"}]})
+    def test_invalid_ai_payload_uses_deterministic_fallback(self, _generate):
+        match = analyze_match(["python"], "Python Developer")
+        result = create_recommendations(match, use_ai=True)
+        self.assertTrue(result["source"].startswith("Built-in"))
+        self.assertTrue(result["items"])
+
+    @patch("career.services.recommendations.generate_json", return_value=None)
+    def test_perfect_match_returns_role_mastery_recommendations(self, _generate):
+        profile = ROLE_PROFILES["Python Developer"]
+        match = analyze_match(profile["required"] + profile["preferred"], "Python Developer")
+        result = create_recommendations(match, use_ai=True)
+        self.assertTrue(result["items"])
+        self.assertTrue(all(item["priority"] == "mastery" for item in result["items"]))

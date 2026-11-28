@@ -1,8 +1,8 @@
+import io
 import re
 
-import pymupdf
-
 from django.conf import settings
+from pypdf import PdfReader
 
 SKILL_KEYWORDS = [
     "python", "java", "javascript", "typescript", "c++", "sql", "mysql",
@@ -23,9 +23,11 @@ SECTION_ALIASES = {
 }
 
 def extract_pdf_text(file_bytes):
+    if not isinstance(file_bytes, (bytes, bytearray)) or not bytes(file_bytes).startswith(b"%PDF-"):
+        raise ValueError("The uploaded file is not a readable PDF.")
     try:
-        with pymupdf.open(stream=file_bytes, filetype="pdf") as doc:
-            text = "\n".join(page.get_text("text") for page in doc)
+        reader = PdfReader(io.BytesIO(file_bytes))
+        text = "\n".join((page.extract_text() or "") for page in reader.pages)
     except Exception as exc:
         raise ValueError("The uploaded file is not a readable PDF.") from exc
     return text

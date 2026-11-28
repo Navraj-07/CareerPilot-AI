@@ -51,8 +51,13 @@ document.addEventListener('submit', function (event) {
   if (button) {
     button.disabled = true;
     const action = form.getAttribute('action') || '';
+    if (button.classList.contains('rec-check-btn') || button.classList.contains('task-toggle')) {
+      button.innerHTML = '<span class="spinner-border spinner-border-sm" aria-hidden="true"></span>';
+      return;
+    }
     const label = action.endsWith('/analyze/') ? 'Analyzing resume…' :
       action.endsWith('/github/') ? 'Analyzing profile…' :
+      action.endsWith('/recommendations/') ? 'Personalizing recommendations…' :
       action.endsWith('/roadmap/') ? 'Building your roadmap…' : 'Please wait…';
     button.innerHTML = '<span class="spinner-border spinner-border-sm me-2" aria-hidden="true"></span>' + label;
   }
