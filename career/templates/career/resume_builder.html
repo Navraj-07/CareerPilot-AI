@@ -1,0 +1,181 @@
+{% extends 'career/base.html' %}
+{% load static %}
+{% block title %}AI Resume Builder | CareerPilot AI{% endblock %}
+{% block content %}
+<link rel="stylesheet" href="{% static 'career/resume_builder.css' %}">
+<div class="workspace-shell">
+  <aside class="sidebar">
+    <div class="sidebar-label">YOUR WORKSPACE</div>
+    <nav class="side-nav" aria-label="Career workspace">
+      <a class="side-link" href="{% url 'workspace' %}"><i class="bi bi-grid-1x2-fill"></i>Overview</a>
+      <a class="side-link" href="{% url 'workspace_section' section='resume' %}"><i class="bi bi-file-earmark-person"></i>Resume Analyzer</a>
+      <a class="side-link active" href="{% url 'resume_builder' %}" aria-current="page"><i class="bi bi-file-earmark-richtext"></i>AI Resume Builder</a>
+      <a class="side-link" href="{% url 'workspace_section' section='github' %}"><i class="bi bi-github"></i>GitHub Analyzer</a>
+      <a class="side-link" href="{% url 'workspace_section' section='match' %}"><i class="bi bi-bullseye"></i>Career Match</a>
+      <a class="side-link" href="{% url 'workspace_section' section='roadmap' %}"><i class="bi bi-map"></i>Learning Roadmap</a>
+      <a class="side-link" href="{% url 'workspace_section' section='interview' %}"><i class="bi bi-chat-square-text"></i>Mock Interview</a>
+      <a class="side-link" href="{% url 'workspace_section' section='progress' %}"><i class="bi bi-graph-up-arrow"></i>My Progress</a>
+    </nav>
+    <div class="sidebar-foot"><span class="local-indicator"><i></i> Ollama · local inference</span><small>Private to your account</small></div>
+  </aside>
+
+  <section class="workspace-content resume-builder-content">
+    <div class="page-heading">
+      <div><div class="section-kicker">TAILOR YOUR EXPERIENCE</div><h1>AI Resume Builder</h1><p class="muted">Create an ATS-friendly draft using your existing resume evidence and a specific job description.</p></div>
+      <span class="local-indicator"><i></i> Local AI · {{ resume_formats|length }} formats</span>
+    </div>
+    <div class="resume-builder-grid">
+      <article class="surface-card form-card">
+        <div class="section-kicker">BUILD A TARGETED DRAFT</div>
+        <h2>Start with your experience.</h2>
+        <p class="muted">Your resume is sent only to your local Ollama service for this request. Drafts are not saved.</p>
+        <form method="post" action="{% url 'resume_builder' %}" enctype="multipart/form-data" class="stack-form resume-builder-form" data-builder-form>
+          {% csrf_token %}
+          {% if resume_history %}
+            <label class="form-label" for="analysis-id">Existing analyzed resume <small>Optional source material</small></label>
+            <select class="form-select" id="analysis-id" name="analysis_id">
+              <option value="" {% if not selected_analysis %}selected{% endif %}>Use the details entered below</option>
+              {% for item in resume_history %}
+                <option value="{{ item.id }}" {% if selected_analysis.id == item.id or form_values.analysis_id == item.id|stringformat:'s' %}selected{% endif %}>{{ item.resume_name }} · {{ item.created_at|date:'M j, Y' }}</option>
+              {% endfor %}
+            </select>
+            <label class="form-label" for="builder-resume">Or add a PDF resume <small>Optional · maximum 5 MB</small></label>
+          {% else %}
+            <label class="form-label" for="builder-resume">Add a PDF resume <small>Optional · maximum 5 MB</small></label>
+          {% endif %}
+          <input class="form-control" id="builder-resume" name="resume" type="file" accept="application/pdf,.pdf">
+          <label class="form-label" for="student-name">Student name</label>
+          <input class="form-control" id="student-name" name="student_name" type="text" maxlength="120" value="{{ form_values.student_name|default:'' }}" autocomplete="name">
+          <label class="form-label" for="student-email">Email address</label>
+          <input class="form-control" id="student-email" name="email" type="email" maxlength="254" value="{{ form_values.email|default:'' }}" autocomplete="email">
+          <label class="form-label" for="student-phone">Phone number</label>
+          <input class="form-control" id="student-phone" name="phone" type="tel" maxlength="40" value="{{ form_values.phone|default:'' }}" autocomplete="tel">
+          <label class="form-label" for="professional-summary">Professional summary</label>
+          <textarea class="form-control" id="professional-summary" name="summary" rows="4" maxlength="3000">{{ form_values.summary|default:'' }}</textarea>
+          <label class="form-label" for="technical-skills">Technical skills <small>Separate skills with commas or new lines</small></label>
+          <textarea class="form-control" id="technical-skills" name="skills" rows="3" maxlength="2000">{{ form_values.skills|default:'' }}</textarea>
+          <label class="form-label" for="education">Education</label>
+          <textarea class="form-control" id="education" name="education" rows="3" maxlength="6000">{{ form_values.education|default:'' }}</textarea>
+          <label class="form-label" for="projects-experience">Projects and experience</label>
+          <textarea class="form-control" id="projects-experience" name="projects_experience" rows="6" maxlength="12000">{{ form_values.projects_experience|default:'' }}</textarea>
+          <label class="form-label" for="job-title">Target job role</label>
+          <input class="form-control" id="job-title" name="job_title" type="text" minlength="2" maxlength="120" required value="{{ form_values.job_title|default:'' }}" placeholder="e.g. Junior Python Developer">
+          <label class="form-label" for="job-description">Job description</label>
+          <textarea class="form-control" id="job-description" name="job_description" rows="8" minlength="30" maxlength="20000" required placeholder="Paste the role responsibilities and requirements here...">{{ form_values.job_description|default:'' }}</textarea>
+          <label class="form-label" for="extra-information">Additional verified information <small>Optional · up to 3,000 characters</small></label>
+          <textarea class="form-control" id="extra-information" name="extra_information" rows="3" maxlength="3000" placeholder="Only include genuine details you want considered.">{{ form_values.extra_information|default:'' }}</textarea>
+          <label class="form-label" for="resume-format">Resume format</label>
+          <select class="form-select" id="resume-format" name="resume_format">
+            <option value="professional" {% if not form_values.resume_format or form_values.resume_format == 'professional' %}selected{% endif %}>Professional</option>
+            <option value="modern" {% if form_values.resume_format == 'modern' %}selected{% endif %}>Modern</option>
+            <option value="minimal" {% if form_values.resume_format == 'minimal' %}selected{% endif %}>Minimal</option>
+          </select>
+          <button class="btn btn-primary" type="submit"><span data-submit-label>Generate targeted resume</span> <i class="bi bi-arrow-right"></i></button>
+        </form>
+        <p class="privacy-note"><i class="bi bi-shield-lock"></i> Generated content is temporary and visible only in this signed-in session.</p>
+      </article>
+
+      <div class="resume-builder-output">
+        {% if generated %}
+          <article class="surface-card ats-card">
+            <div class="card-heading"><div><div class="section-kicker">JOB DESCRIPTION ALIGNMENT</div><h2>ATS optimization</h2></div><div class="ats-score"><strong>{{ generated.ats.score }}%</strong><span>internal estimate</span></div></div>
+            <p class="ats-disclaimer">{{ generated.ats.score_note }}</p>
+            <div class="ats-columns">
+              <div><h3>Keyword matches <span>{{ generated.ats.matches|length }}</span></h3><div class="tag-list">{% for keyword in generated.ats.matches %}<span class="skill-tag skill-good">{{ keyword }}</span>{% empty %}<span class="muted">No recognized skills matched.</span>{% endfor %}</div></div>
+              <div><h3>Missing relevant keywords <span>{{ generated.ats.missing|length }}</span></h3><div class="tag-list">{% for keyword in generated.ats.missing %}<span class="skill-tag skill-gap">{{ keyword }}</span>{% empty %}<span class="muted">No missing recognized skills.</span>{% endfor %}</div></div>
+            </div>
+            <h3>Relevant technical skills</h3><div class="tag-list">{% for skill in generated.ats.relevant_skills %}<span class="skill-tag skill-good">{{ skill }}</span>{% empty %}<span class="muted">No matched technical skills identified yet.</span>{% endfor %}</div>
+            <h3>Suggestions</h3><ul class="ats-suggestions">{% for suggestion in generated.ats.suggestions %}<li>{{ suggestion }}</li>{% endfor %}</ul>
+            <p class="format-recommendation"><b>Formatting:</b> {{ generated.ats.formatting }}</p>
+          </article>
+          <div class="resume-actions" aria-label="Resume actions">
+            <button type="button" class="btn btn-primary" data-download-resume><i class="bi bi-file-earmark-pdf"></i> Download PDF</button>
+            <button type="button" class="btn btn-outline" data-print-resume><i class="bi bi-printer"></i> Print Resume</button>
+            <button type="button" class="btn btn-outline" data-edit-resume><i class="bi bi-pencil-square"></i> Edit Resume</button>
+            <a class="btn btn-outline" href="{% url 'resume_builder' %}"><i class="bi bi-arrow-clockwise"></i> Regenerate</a>
+            <span class="edit-hint" data-edit-hint hidden>Editing is on. Click Edit Resume when finished.</span>
+          </div>
+          <article class="resume-preview format-{{ generated.resume_format }}" aria-label="Generated resume preview">
+            <header class="resume-preview-header">
+              <h1 data-editable {% if not generated.resume.contact.name %}data-placeholder="Add your name"{% endif %}>{% if generated.resume.contact.name %}{{ generated.resume.contact.name }}{% endif %}</h1>
+              <div class="resume-contact" data-editable>
+                {% if generated.resume.contact.email %}<span>{{ generated.resume.contact.email }}</span>{% endif %}
+                {% if generated.resume.contact.phone %}<span>{{ generated.resume.contact.phone }}</span>{% endif %}
+                {% if generated.resume.contact.location %}<span>{{ generated.resume.contact.location }}</span>{% endif %}
+                {% if generated.resume.contact.linkedin %}<span>{{ generated.resume.contact.linkedin }}</span>{% endif %}
+              </div>
+            </header>
+            {% if generated.resume.summary %}<section class="resume-section"><h2>Professional Summary</h2><p data-editable>{{ generated.resume.summary }}</p></section>{% endif %}
+            {% if generated.resume.skills %}<section class="resume-section"><h2>Technical Skills</h2><p class="resume-skill-list" data-editable>{{ generated.resume.skills|join:', ' }}</p></section>{% endif %}
+            {% if generated.resume.experience %}<section class="resume-section"><h2>Work Experience</h2>{% for item in generated.resume.experience %}<div class="resume-entry"><div class="resume-entry-heading"><strong data-editable>{{ item.title }}</strong><span data-editable>{{ item.dates }}</span></div>{% if item.company %}<p class="resume-entry-subtitle" data-editable>{{ item.company }}</p>{% endif %}{% if item.bullets %}<ul>{% for bullet in item.bullets %}<li data-editable>{{ bullet }}</li>{% endfor %}</ul>{% endif %}</div>{% endfor %}</section>{% endif %}
+            {% if generated.resume.projects %}<section class="resume-section"><h2>Projects</h2>{% for item in generated.resume.projects %}<div class="resume-entry"><strong data-editable>{{ item.name }}</strong>{% if item.technologies %}<p class="resume-entry-subtitle" data-editable>{{ item.technologies|join:', ' }}</p>{% endif %}{% if item.description %}<ul>{% for description in item.description %}<li data-editable>{{ description }}</li>{% endfor %}</ul>{% endif %}</div>{% endfor %}</section>{% endif %}
+            {% if generated.resume.education %}<section class="resume-section"><h2>Education</h2>{% for item in generated.resume.education %}<div class="resume-entry"><div class="resume-entry-heading"><strong data-editable>{{ item.qualification }}</strong><span data-editable>{{ item.dates }}</span></div>{% if item.institution %}<p class="resume-entry-subtitle" data-editable>{{ item.institution }}</p>{% endif %}</div>{% endfor %}</section>{% endif %}
+            {% if generated.resume.certifications %}<section class="resume-section"><h2>Certifications</h2><ul>{% for item in generated.resume.certifications %}<li data-editable>{{ item }}</li>{% endfor %}</ul></section>{% endif %}
+            {% if generated.resume.achievements %}<section class="resume-section"><h2>Achievements</h2><ul>{% for item in generated.resume.achievements %}<li data-editable>{{ item }}</li>{% endfor %}</ul></section>{% endif %}
+            {% if not generated.resume.summary and not generated.resume.skills and not generated.resume.experience and not generated.resume.projects and not generated.resume.education and not generated.resume.certifications and not generated.resume.achievements %}
+              <p class="muted resume-empty">No resume sections could be generated from the available evidence. Add more source details and try again.</p>
+            {% endif %}
+            <footer class="resume-preview-footer">Draft · {{ generated.model }} · {{ generated.resume_format|title }} format</footer>
+          </article>
+        {% else %}
+          <article class="surface-card builder-empty-state">
+            <span class="empty-state-icon"><i class="bi bi-file-earmark-person"></i></span>
+            <div class="section-kicker">YOUR PREVIEW WILL APPEAR HERE</div>
+            <h2>Keep every claim grounded in your experience.</h2>
+            <p class="muted">The builder can tailor wording to a role, but it will not add skills that are not in your supplied resume evidence. Review and edit the draft before exporting.</p>
+            {% if resume_history %}<p class="muted">Your latest analyzed resume, <b>{{ resume_history.0.resume_name }}</b>, is ready to use.</p>{% else %}<p class="muted">Upload a readable text-based PDF to get started. Scanned PDFs need OCR before they can be used.</p>{% endif %}
+          </article>
+        {% endif %}
+      </div>
+    </div>
+  </section>
+</div>
+<form method="post" action="{% url 'resume_builder_pdf' %}" data-pdf-form hidden>
+  {% csrf_token %}
+  <textarea name="resume_text"></textarea>
+</form>
+{% endblock %}
+{% block scripts %}
+<script>
+document.addEventListener('DOMContentLoaded', function () {
+  const form = document.querySelector('[data-builder-form]');
+  if (form) {
+    form.addEventListener('submit', function () {
+      const label = form.querySelector('[data-submit-label]');
+      if (label) label.textContent = 'Generating with local AI…';
+    });
+  }
+  document.querySelectorAll('[data-print-resume]').forEach(function (button) {
+    button.addEventListener('click', function () { window.print(); });
+  });
+  const downloadButton = document.querySelector('[data-download-resume]');
+  const pdfForm = document.querySelector('[data-pdf-form]');
+  if (downloadButton && pdfForm) {
+    downloadButton.addEventListener('click', function () {
+      const preview = document.querySelector('.resume-preview');
+      const content = preview
+        ? Array.from(preview.querySelectorAll('.resume-preview-header, .resume-section'))
+          .map(function (section) { return section.innerText.trim(); })
+          .filter(Boolean)
+          .join('\n\n')
+        : '';
+      pdfForm.querySelector('textarea[name="resume_text"]').value = content;
+      pdfForm.submit();
+    });
+  }
+  const editButton = document.querySelector('[data-edit-resume]');
+  if (editButton) {
+    editButton.addEventListener('click', function () {
+      const editing = editButton.dataset.editing !== 'true';
+      editButton.dataset.editing = String(editing);
+      editButton.innerHTML = editing ? '<i class="bi bi-check2"></i> Finish Editing' : '<i class="bi bi-pencil-square"></i> Edit Resume';
+      document.querySelectorAll('[data-editable]').forEach(function (item) {
+        item.contentEditable = String(editing);
+      });
+      const hint = document.querySelector('[data-edit-hint]');
+      if (hint) hint.hidden = !editing;
+    });
+  }
+});
+</script>
+{% endblock %}

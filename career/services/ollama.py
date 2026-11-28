@@ -6,6 +6,13 @@ from django.conf import settings
 OLLAMA_URL = "http://localhost:11434/api/generate"
 MODEL = getattr(settings, "CAREER_OLLAMA_MODEL", "qwen2.5:3b")
 
+
+class OllamaGenerationError(Exception):
+    def __init__(self, message, *, retryable=False):
+        super().__init__(message)
+        self.retryable = retryable
+
+
 FREE_RESOURCES = {
     "python": ["Official Python tutorial", "Exercism Python track"],
     "data": ["Kaggle Learn", "pandas getting-started guides"],
@@ -14,19 +21,85 @@ FREE_RESOURCES = {
 }
 
 
-def generate_json(prompt, timeout=120):
+def generate_json(prompt, timeout=120, *, raise_errors=False, options=None, response_format="json"):
+    payload = {
+        "model": MODEL,
+        "prompt": prompt,
+        "format": response_format,
+        "stream": False,
+    }
+    if options:
+        payload["options"] = options
     try:
         response = requests.post(
             OLLAMA_URL,
-            json={"model": MODEL, "prompt": prompt, "format": "json", "stream": False},
+            json=payload,
             timeout=timeout,
         )
         response.raise_for_status()
-        content = response.json().get("response", "")
-        result = json.loads(content)
-    except (requests.RequestException, ValueError, TypeError):
+    except requests.ConnectTimeout as exc:
+        message = f"Connection to Ollama at http://localhost:11434 timed out. Start or check the local Ollama service."
+        if raise_errors:
+            raise OllamaGenerationError(message) from exc
         return None
-    return result if isinstance(result, dict) else None
+    except requests.ReadTimeout as exc:
+        message = "Ollama is still processing; the request exceeded its response timeout. Try again with less input if this persists."
+        if raise_errors:
+            raise OllamaGenerationError(message) from exc
+        return None
+    except requests.ConnectionError as exc:
+        message = f"Could not connect to Ollama at http://localhost:11434. Start the local Ollama service and try again."
+        if raise_errors:
+            raise OllamaGenerationError(message) from exc
+        return None
+    except requests.HTTPError as exc:
+        response = exc.response
+        try:
+            error = response.json().get("error", "") if response is not None else ""
+        except (ValueError, TypeError, AttributeError):
+            error = ""
+        if "model" in error.lower() and "not found" in error.lower():
+            message = f"Ollama model '{MODEL}' is not installed. Run `ollama pull {MODEL}` and try again."
+        else:
+            message = f"Ollama rejected the request: {error or exc}"
+        if raise_errors:
+            raise OllamaGenerationError(message) from exc
+        return None
+    except requests.RequestException as exc:
+        message = f"Ollama request failed: {exc}"
+        if raise_errors:
+            raise OllamaGenerationError(message) from exc
+        return None
+
+    try:
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise ValueError("Ollama returned an unexpected response format.")
+        done_reason = payload.get("done_reason")
+        if raise_errors and (
+            payload.get("done") is False
+            or isinstance(done_reason, str) and done_reason.casefold() in {"length", "max_tokens"}
+        ):
+            raise OllamaGenerationError(
+                f"Ollama stopped before completing the response (finish reason: {done_reason or 'incomplete'}).",
+                retryable=True,
+            )
+        content = payload.get("response")
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("Ollama returned an empty response.")
+        result = json.loads(content)
+    except (ValueError, TypeError) as exc:
+        if raise_errors:
+            raise OllamaGenerationError(
+                f"Could not parse Ollama's JSON response: {exc}",
+                retryable=True,
+            ) from exc
+        return None
+    if not isinstance(result, dict):
+        if raise_errors:
+            raise OllamaGenerationError("Ollama returned JSON, but it was not an object.", retryable=True)
+        return None
+    return result
 
 
 def _valid_roadmap(data):
